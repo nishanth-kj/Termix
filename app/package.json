@@ -10,7 +10,7 @@
     "build:e2e": "tsc --noEmit && vite build --mode e2e"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "vite": "^8.3.5"
   },
