@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in Termix does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do not paste passwords, private keys, or host names you want to keep private.
+        Security problems go to a [private advisory](https://github.com/nishanth-kj/Termix/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Add a machine with key authentication
+        2. Open a terminal
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Termix version
+      placeholder: v0.2.0, or a commit hash
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Android
+        - iOS
+        - CLI
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Remote server
+      description: OS and SSH server of the machine you connected to, if relevant.
+      placeholder: Ubuntu 24.04, OpenSSH 9.6
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error text
+      description: Remove anything sensitive first.
+      render: text

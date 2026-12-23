@@ -3,6 +3,8 @@
 //! A host key is pinned only when the caller names the exact fingerprint it
 //! wants to trust. "Trust whatever is presented" is deliberately not possible.
 
+pub mod config_sync;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,8 +20,20 @@ use termix_sync::{is_safe_relative, list_local, plan, Direction, ListedFile, Syn
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-const PASSWORD_SECRET: &str = "password";
+pub(crate) const PASSWORD_SECRET: &str = "password";
+pub(crate) const KEY_SECRET: &str = "private_key";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Settings keys for config sync. The passphrase is stored encrypted by the vault.
+pub const SYNC_HOST: &str = "sync.host";
+pub const SYNC_PATH: &str = "sync.path";
+pub const SYNC_SECRETS: &str = "sync.include_secrets";
+pub const SYNC_LAST_AT: &str = "sync.last_at";
+const SYNC_PASSPHRASE: &str = "sync.passphrase";
+
+/// What a persistent terminal runs: attach to (or start) the tmux session
+/// `termix`, so any device can pick it up. Without tmux it falls back to the
+/// login shell. It runs under `sh` so the login shell's syntax does not matter.
+pub const PERSISTENT_SHELL_COMMAND: &str = "sh -c 'if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s termix; else exec \"${SHELL:-/bin/sh}\" -l; fi'";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -51,6 +65,14 @@ pub enum SessionError {
     BadMetrics(String, String),
     #[error("refusing an unsafe path from the sync plan: {0}")]
     UnsafePath(String),
+    #[error("{0}")]
+    Bundle(String),
+    #[error("wrong passphrase, or the bundle was not written with it")]
+    WrongPassphrase,
+    #[error("enter the sync passphrase")]
+    NeedsPassphrase,
+    #[error("{0}")]
+    Key(String),
 }
 
 /// The local database and the key that protects its secrets.
@@ -87,12 +109,77 @@ impl Workspace {
         Ok(self.saved_password(machine)?.is_some())
     }
 
-    /// The saved password as credentials, or an error if nothing was saved.
+    /// Save a pasted private key, encrypted. It is checked first, so a typo is
+    /// reported now rather than at the next connection. Passphrase-protected
+    /// keys are refused: storing the passphrase beside the key would add nothing.
+    pub fn remember_key(&self, machine: &Machine, key: &str) -> Result<(), SessionError> {
+        termix_ssh::validate_private_key(key, None).map_err(|_| {
+            SessionError::Key(
+                "only a key without a passphrase can be saved; it is encrypted on this device instead"
+                    .into(),
+            )
+        })?;
+        self.db
+            .set_machine_secret(&self.vault, machine.id, KEY_SECRET, key.trim().as_bytes())?;
+        Ok(())
+    }
+
+    pub fn forget_key(&self, machine: &Machine) -> Result<(), SessionError> {
+        self.db.clear_machine_secret(machine.id, KEY_SECRET)?;
+        Ok(())
+    }
+
+    pub fn has_saved_key(&self, machine: &Machine) -> Result<bool, SessionError> {
+        Ok(self
+            .db
+            .machine_secret(&self.vault, machine.id, KEY_SECRET)?
+            .is_some())
+    }
+
+    /// Saved credentials: the key if one is saved, otherwise the password.
     pub fn saved_auth(&self, machine: &Machine) -> Result<Auth, SessionError> {
+        if let Some(key) = self
+            .db
+            .machine_secret(&self.vault, machine.id, KEY_SECRET)?
+        {
+            let key = Zeroizing::new(key);
+            return Ok(Auth::PrivateKeyData {
+                key: String::from_utf8_lossy(&key).into_owned(),
+                passphrase: None,
+            });
+        }
         let password = self
             .saved_password(machine)?
             .ok_or_else(|| SessionError::NoCredentials(machine.name.clone()))?;
         Ok(Auth::Password(password.to_string()))
+    }
+
+    pub fn remember_sync_passphrase(&self, passphrase: &str) -> Result<(), SessionError> {
+        let sealed = self
+            .vault
+            .encrypt(passphrase.as_bytes())
+            .map_err(termix_storage::StoreError::from)?;
+        self.db.set_setting(SYNC_PASSPHRASE, Some(&sealed))?;
+        Ok(())
+    }
+
+    pub fn forget_sync_passphrase(&self) -> Result<(), SessionError> {
+        self.db.set_setting(SYNC_PASSPHRASE, None)?;
+        Ok(())
+    }
+
+    pub fn saved_sync_passphrase(&self) -> Result<Option<Zeroizing<String>>, SessionError> {
+        let Some(sealed) = self.db.setting(SYNC_PASSPHRASE)? else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(
+            self.vault
+                .decrypt(&sealed)
+                .map_err(termix_storage::StoreError::from)?,
+        );
+        Ok(Some(Zeroizing::new(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )))
     }
 
     fn saved_password(&self, machine: &Machine) -> Result<Option<Zeroizing<String>>, SessionError> {
@@ -161,12 +248,22 @@ impl Workspace {
         command: &str,
         confirmed: bool,
     ) -> Result<ExecResult, SessionError> {
-        let prepared = prepare(command, confirmed).map_err(|_| SessionError::NeedsConfirmation)?;
+        let body = check_command(command, confirmed)?;
         let session = self.connect(machine, auth, trust_fingerprint).await?;
-        let result = session.exec(&prepared.body).await?;
-        self.db
-            .log(Some(machine.id), "exec", &redact(&prepared.body))?;
+        let result = self.run_checked(&session, machine, &body).await;
         let _ = session.disconnect().await;
+        result
+    }
+
+    /// Run a command that already passed [`check_command`] on an open session.
+    pub async fn run_checked(
+        &self,
+        session: &SshSession,
+        machine: &Machine,
+        body: &str,
+    ) -> Result<ExecResult, SessionError> {
+        let result = session.exec(body).await?;
+        self.db.log(Some(machine.id), "exec", &redact(body))?;
         Ok(result)
     }
 
@@ -226,6 +323,14 @@ impl Workspace {
         )?;
         Ok(sync_plan.copies.len())
     }
+}
+
+/// The confirmation rule on its own, so a caller with a pooled connection can
+/// apply it before touching the network. Returns the command to run.
+pub fn check_command(command: &str, confirmed: bool) -> Result<String, SessionError> {
+    prepare(command, confirmed)
+        .map(|prepared| prepared.body)
+        .map_err(|_| SessionError::NeedsConfirmation)
 }
 
 /// Sample a Linux host over an open session.

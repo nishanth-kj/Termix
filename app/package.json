@@ -5,6 +5,9 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
+    "dev": "cargo tauri dev",
+    "app": "npm run build && cargo app",
+    "bundle": "cargo tauri build",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "build:e2e": "tsc --noEmit && vite build --mode e2e"

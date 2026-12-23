@@ -37,6 +37,7 @@ async fn fixture() -> Fixture {
             notes: String::new(),
             tags: Vec::new(),
             group: None,
+            persistent_shell: false,
         })
         .unwrap();
     Fixture {

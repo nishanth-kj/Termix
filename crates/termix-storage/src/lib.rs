@@ -68,6 +68,56 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 "#;
 
+/// Changes after the first schema, applied in order exactly once.
+const MIGRATIONS: &[(i64, &str)] = &[(
+    2,
+    r#"
+ALTER TABLE machines ADD COLUMN persistent_shell INTEGER NOT NULL DEFAULT 0;
+-- Deleted machines are remembered so a sync does not bring them back.
+CREATE TABLE IF NOT EXISTS deleted_machines (
+    id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forwards (
+    id TEXT PRIMARY KEY,
+    machine_id TEXT NOT NULL,
+    bind_port INTEGER NOT NULL,
+    target_host TEXT NOT NULL,
+    target_port INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+"#,
+)];
+
+const MACHINE_COLUMNS: &str = "id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, last_connected_at, persistent_shell";
+
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (1)",
+        [],
+    )?;
+    for (version, sql) in MIGRATIONS {
+        let applied: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+            params![version],
+            |row| row.get(0),
+        )?;
+        if applied {
+            continue;
+        }
+        // A failed migration leaves the database as it was.
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            params![version],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -84,6 +134,8 @@ pub enum StoreError {
     AmbiguousName(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(&'static str),
 }
 
 pub struct Database {
@@ -95,21 +147,17 @@ impl Database {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version) VALUES (1)",
-            [],
-        )?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -121,8 +169,8 @@ impl Database {
         let id = Uuid::new_v4();
         let conn = self.conn.lock().expect("database lock");
         conn.execute(
-            "INSERT INTO machines (id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10)",
+            "INSERT INTO machines (id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, persistent_shell)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10, ?11)",
             params![
                 id.to_string(),
                 machine.name.trim(),
@@ -132,30 +180,240 @@ impl Database {
                 machine.protocol.as_str(),
                 machine.os_hint,
                 machine.notes,
-                machine.group,
+                clean_group(machine.group.as_deref()),
                 now.to_rfc3339(),
+                machine.persistent_shell,
             ],
         )?;
-        for tag in &machine.tags {
-            let tag = tag.trim();
-            if tag.is_empty() {
-                continue;
-            }
-            conn.execute(
-                "INSERT OR IGNORE INTO machine_tags (machine_id, tag) VALUES (?1, ?2)",
-                params![id.to_string(), tag],
-            )?;
-        }
+        replace_tags(&conn, id, &machine.tags)?;
         drop(conn);
         self.machine(id)?.ok_or(StoreError::NotFound(id))
     }
 
-    pub fn list_machines(&self) -> Result<Vec<Machine>, StoreError> {
+    /// Change a saved machine. Its id, pinned host key, and saved secrets stay.
+    pub fn update_machine(
+        &self,
+        id: MachineId,
+        machine: NewMachine,
+    ) -> Result<Machine, StoreError> {
+        machine.validate()?;
+        let conn = self.conn.lock().expect("database lock");
+        let changed = conn.execute(
+            "UPDATE machines SET name = ?1, host = ?2, port = ?3, username = ?4, protocol = ?5,
+                os_hint = ?6, notes = ?7, group_name = ?8, persistent_shell = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                machine.name.trim(),
+                machine.host.trim(),
+                machine.port,
+                machine.username.trim(),
+                machine.protocol.as_str(),
+                machine.os_hint,
+                machine.notes,
+                clean_group(machine.group.as_deref()),
+                machine.persistent_shell,
+                Utc::now().to_rfc3339(),
+                id.to_string(),
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        replace_tags(&conn, id, &machine.tags)?;
+        drop(conn);
+        self.machine(id)?.ok_or(StoreError::NotFound(id))
+    }
+
+    /// Write a machine exactly as another device described it, keeping its id
+    /// and timestamps. Used by sync, which decides beforehand which copy wins.
+    pub fn put_synced_machine(&self, machine: &Machine) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "INSERT INTO machines (id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, last_connected_at, persistent_shell)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, host = excluded.host, port = excluded.port,
+                username = excluded.username, protocol = excluded.protocol, os_hint = excluded.os_hint,
+                favorite = excluded.favorite, notes = excluded.notes, group_name = excluded.group_name,
+                updated_at = excluded.updated_at, persistent_shell = excluded.persistent_shell,
+                last_connected_at = COALESCE(machines.last_connected_at, excluded.last_connected_at)",
+            params![
+                machine.id.to_string(),
+                machine.name,
+                machine.host,
+                machine.port,
+                machine.username,
+                machine.protocol.as_str(),
+                machine.os_hint,
+                machine.favorite,
+                machine.notes,
+                machine.group,
+                machine.created_at.to_rfc3339(),
+                machine.updated_at.to_rfc3339(),
+                machine.last_connected_at.map(|at| at.to_rfc3339()),
+                machine.persistent_shell,
+            ],
+        )?;
+        replace_tags(&conn, machine.id, &machine.tags)?;
+        conn.execute(
+            "DELETE FROM deleted_machines WHERE id = ?1",
+            params![machine.id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Machines deleted on this device, with when, so sync can delete them elsewhere.
+    pub fn deleted_machines(&self) -> Result<Vec<(MachineId, DateTime<Utc>)>, StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut stmt = conn.prepare("SELECT id, deleted_at FROM deleted_machines")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, at) = row?;
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.push((id, parse_time(&at)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record a deletion that happened on another device, and apply it here.
+    pub fn apply_synced_deletion(
+        &self,
+        id: MachineId,
+        deleted_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        // NotFound only means this device never had it.
+        match self.delete_machine_at(id, deleted_at) {
+            Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn known_hosts(&self) -> Result<Vec<KnownHost>, StoreError> {
         let conn = self.conn.lock().expect("database lock");
         let mut stmt = conn.prepare(
-            "SELECT id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, last_connected_at
-             FROM machines ORDER BY favorite DESC, name COLLATE NOCASE",
+            "SELECT host, port, algorithm, fingerprint FROM known_hosts ORDER BY host, port",
         )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KnownHost {
+                host: row.get(0)?,
+                port: row.get(1)?,
+                algorithm: row.get(2)?,
+                fingerprint: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        Ok(conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        match value {
+            Some(value) => conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?,
+            None => conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+        Ok(())
+    }
+
+    pub fn add_forward(
+        &self,
+        machine_id: MachineId,
+        forward: &NewForward,
+    ) -> Result<SavedForward, StoreError> {
+        forward.validate()?;
+        let id = Uuid::new_v4();
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "INSERT INTO forwards (id, machine_id, bind_port, target_host, target_port, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id.to_string(),
+                machine_id.to_string(),
+                forward.bind_port,
+                forward.target_host.trim(),
+                forward.target_port,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(SavedForward {
+            id,
+            machine_id,
+            bind_port: forward.bind_port,
+            target_host: forward.target_host.trim().to_string(),
+            target_port: forward.target_port,
+        })
+    }
+
+    pub fn forwards(&self, machine_id: MachineId) -> Result<Vec<SavedForward>, StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, machine_id, bind_port, target_host, target_port FROM forwards
+             WHERE machine_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![machine_id.to_string()], map_forward)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn all_forwards(&self) -> Result<Vec<SavedForward>, StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, machine_id, bind_port, target_host, target_port FROM forwards ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], map_forward)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Keep a forward definition from another device. Its id makes this idempotent.
+    pub fn put_synced_forward(&self, forward: &SavedForward) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "INSERT OR IGNORE INTO forwards (id, machine_id, bind_port, target_host, target_port, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                forward.id.to_string(),
+                forward.machine_id.to_string(),
+                forward.bind_port,
+                forward.target_host,
+                forward.target_port,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_forward(&self, id: Uuid) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "DELETE FROM forwards WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_machines(&self) -> Result<Vec<Machine>, StoreError> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MACHINE_COLUMNS} FROM machines ORDER BY favorite DESC, name COLLATE NOCASE"
+        ))?;
         let rows = stmt.query_map([], map_machine)?;
         let mut machines = Vec::new();
         for row in rows {
@@ -168,10 +426,9 @@ impl Database {
 
     pub fn machine(&self, id: MachineId) -> Result<Option<Machine>, StoreError> {
         let conn = self.conn.lock().expect("database lock");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, last_connected_at
-             FROM machines WHERE id = ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MACHINE_COLUMNS} FROM machines WHERE id = ?1"
+        ))?;
         let mut rows = stmt.query(params![id.to_string()])?;
         if let Some(row) = rows.next()? {
             let mut machine = map_machine(row)?;
@@ -192,10 +449,9 @@ impl Database {
             return self.machine(id)?.ok_or(StoreError::NotFound(id));
         }
         let conn = self.conn.lock().expect("database lock");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, host, port, username, protocol, os_hint, favorite, notes, group_name, created_at, updated_at, last_connected_at
-             FROM machines WHERE name = ?1 COLLATE NOCASE",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MACHINE_COLUMNS} FROM machines WHERE name = ?1 COLLATE NOCASE"
+        ))?;
         let rows = stmt.query_map(params![key], map_machine)?;
         let mut matches = Vec::new();
         for row in rows {
@@ -223,7 +479,20 @@ impl Database {
     }
 
     pub fn delete_machine(&self, id: MachineId) -> Result<(), StoreError> {
+        self.delete_machine_at(id, Utc::now())
+    }
+
+    fn delete_machine_at(&self, id: MachineId, at: DateTime<Utc>) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "INSERT INTO deleted_machines (id, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+            params![id.to_string(), at.to_rfc3339()],
+        )?;
+        conn.execute(
+            "DELETE FROM forwards WHERE machine_id = ?1",
+            params![id.to_string()],
+        )?;
         conn.execute(
             "DELETE FROM machine_tags WHERE machine_id = ?1",
             params![id.to_string()],
@@ -439,6 +708,44 @@ impl Database {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KnownHost {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+}
+
+/// A port forward to start on demand: `127.0.0.1:bind_port` here reaches
+/// `target_host:target_port` as seen from the machine. `bind_port` 0 picks a free port.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NewForward {
+    pub bind_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+impl NewForward {
+    fn validate(&self) -> Result<(), StoreError> {
+        if self.target_host.trim().is_empty() {
+            return Err(StoreError::Invalid("the target host is empty"));
+        }
+        if self.target_port == 0 {
+            return Err(StoreError::Invalid("the target port must be 1-65535"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedForward {
+    pub id: Uuid,
+    pub machine_id: MachineId,
+    pub bind_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
     pub id: Uuid,
@@ -453,6 +760,39 @@ pub struct Activity {
     pub machine_id: Option<MachineId>,
     pub action: String,
     pub detail: String,
+}
+
+fn map_forward(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedForward> {
+    Ok(SavedForward {
+        id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap_or_else(|_| Uuid::nil()),
+        machine_id: Uuid::parse_str(&row.get::<_, String>(1)?).unwrap_or_else(|_| Uuid::nil()),
+        bind_port: row.get(2)?,
+        target_host: row.get(3)?,
+        target_port: row.get(4)?,
+    })
+}
+
+/// An empty group name means no group.
+fn clean_group(group: Option<&str>) -> Option<&str> {
+    group.map(str::trim).filter(|group| !group.is_empty())
+}
+
+fn replace_tags(conn: &Connection, id: MachineId, tags: &[String]) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM machine_tags WHERE machine_id = ?1",
+        params![id.to_string()],
+    )?;
+    for tag in tags
+        .iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO machine_tags (machine_id, tag) VALUES (?1, ?2)",
+            params![id.to_string(), tag],
+        )?;
+    }
+    Ok(())
 }
 
 fn tags_for(conn: &Connection, id: MachineId) -> rusqlite::Result<Vec<String>> {
@@ -478,6 +818,7 @@ fn map_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Machine> {
         created_at: parse_time(&row.get::<_, String>(10)?),
         updated_at: parse_time(&row.get::<_, String>(11)?),
         last_connected_at: row.get::<_, Option<String>>(12)?.map(|s| parse_time(&s)),
+        persistent_shell: row.get::<_, i64>(13)? != 0,
         tags: Vec::new(),
     })
 }
@@ -522,6 +863,7 @@ mod tests {
             notes: String::new(),
             tags: vec!["prod".into(), "edge".into()],
             group: Some("production".into()),
+            persistent_shell: false,
         }
     }
 
@@ -583,6 +925,85 @@ mod tests {
             db.machine_secret(&vault, machine.id, "password").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn updating_keeps_the_id_and_replaces_tags() {
+        let db = Database::open_in_memory().unwrap();
+        let created = db.insert_machine(sample()).unwrap();
+        let mut changed = sample();
+        changed.name = "edge-2".into();
+        changed.tags = vec!["staging".into()];
+        changed.group = Some("  ".into());
+        changed.persistent_shell = true;
+        let updated = db.update_machine(created.id, changed).unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "edge-2");
+        assert_eq!(updated.tags, vec!["staging".to_string()]);
+        assert_eq!(updated.group, None);
+        assert!(updated.persistent_shell);
+        assert!(matches!(
+            db.update_machine(Uuid::new_v4(), sample()),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn deleting_leaves_a_tombstone_that_a_synced_copy_clears() {
+        let db = Database::open_in_memory().unwrap();
+        let machine = db.insert_machine(sample()).unwrap();
+        db.add_forward(
+            machine.id,
+            &NewForward {
+                bind_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: 5432,
+            },
+        )
+        .unwrap();
+        db.delete_machine(machine.id).unwrap();
+        assert_eq!(db.deleted_machines().unwrap()[0].0, machine.id);
+        assert!(db.all_forwards().unwrap().is_empty());
+        db.put_synced_machine(&machine).unwrap();
+        assert!(db.deleted_machines().unwrap().is_empty());
+        assert_eq!(db.list_machines().unwrap()[0].id, machine.id);
+        db.apply_synced_deletion(Uuid::new_v4(), Utc::now())
+            .unwrap();
+    }
+
+    #[test]
+    fn migrations_upgrade_a_version_one_database() {
+        let path = std::env::temp_dir().join(format!("termix-migrate-{}.sqlite", Uuid::new_v4()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO machines (id, name, host, port, username, protocol, favorite, notes, created_at, updated_at)
+                 VALUES (?1, 'old', 'h', 22, 'u', 'ssh', 0, '', ?2, ?2)",
+                params![Uuid::new_v4().to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let machines = db.list_machines().unwrap();
+        assert_eq!(machines.len(), 1);
+        assert!(!machines[0].persistent_shell);
+        drop(db);
+        // Opening again must not re-run the migration.
+        Database::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.setting("theme").unwrap(), None);
+        db.set_setting("theme", Some("light")).unwrap();
+        assert_eq!(db.setting("theme").unwrap().as_deref(), Some("light"));
+        db.set_setting("theme", None).unwrap();
+        assert_eq!(db.setting("theme").unwrap(), None);
     }
 
     #[test]

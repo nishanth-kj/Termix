@@ -2,9 +2,11 @@
 //!
 //! Unknown and mismatched host keys are rejected. Callers must show the
 //! fingerprint and, only after the user agrees, store it and reconnect.
-//! Jump hosts, proxies, and ssh-agent are not implemented.
+//! Local port forwarding is in [`forward`]. Jump hosts, proxies, and ssh-agent
+//! are not implemented.
 
-use std::path::Path;
+pub mod forward;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +53,23 @@ pub enum Auth {
         path: std::path::PathBuf,
         passphrase: Option<String>,
     },
+    /// An OpenSSH or PEM private key held in memory. iOS and Android cannot
+    /// hand the app a file path, so the key is pasted and stored encrypted.
+    PrivateKeyData {
+        key: String,
+        passphrase: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for Auth {
+    // Never print a password or a key, even in a debug log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Password(_) => "Auth::Password(<redacted>)",
+            Self::PrivateKey { .. } => "Auth::PrivateKey(<path>)",
+            Self::PrivateKeyData { .. } => "Auth::PrivateKeyData(<redacted>)",
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -165,8 +184,14 @@ impl SshSession {
                     }
                 }
                 Auth::PrivateKey { path, passphrase } => {
-                    authenticate_key(&mut handle, &request.username, &path, passphrase.as_deref())
-                        .await?;
+                    let key = russh::keys::load_secret_key(&path, passphrase.as_deref()).map_err(
+                        |error| SshError::Message(format!("could not read private key: {error}")),
+                    )?;
+                    authenticate_key(&mut handle, &request.username, key).await?;
+                }
+                Auth::PrivateKeyData { key, passphrase } => {
+                    let key = parse_private_key(&key, passphrase.as_deref())?;
+                    authenticate_key(&mut handle, &request.username, key).await?;
                 }
             }
             Ok(handle)
@@ -212,12 +237,31 @@ impl SshSession {
     }
 
     pub async fn open_shell(&self, columns: u32, rows: u32) -> Result<Shell, SshError> {
+        self.open_shell_with(columns, rows, None).await
+    }
+
+    /// A terminal that runs `command` instead of the login shell, for example
+    /// to attach to a tmux session that outlives this connection.
+    pub async fn open_shell_with(
+        &self,
+        columns: u32,
+        rows: u32,
+        command: Option<&str>,
+    ) -> Result<Shell, SshError> {
         let channel = self.handle.channel_open_session().await?;
         channel
             .request_pty(false, "xterm-256color", columns, rows, 0, 0, &[])
             .await?;
-        channel.request_shell(true).await?;
+        match command {
+            Some(command) => channel.exec(true, command).await?,
+            None => channel.request_shell(true).await?,
+        }
         Ok(Shell { channel })
+    }
+
+    /// True once the connection has ended, from either side.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     pub async fn disconnect(&self) -> Result<(), SshError> {
@@ -232,14 +276,25 @@ impl SshSession {
     }
 }
 
+/// Check that pasted text is a private key this client can use, without
+/// connecting. Returns the key's algorithm.
+pub fn validate_private_key(key: &str, passphrase: Option<&str>) -> Result<String, SshError> {
+    Ok(parse_private_key(key, passphrase)?.algorithm().to_string())
+}
+
+fn parse_private_key(
+    key: &str,
+    passphrase: Option<&str>,
+) -> Result<russh::keys::PrivateKey, SshError> {
+    russh::keys::decode_secret_key(key.trim(), passphrase)
+        .map_err(|error| SshError::Message(format!("could not read private key: {error}")))
+}
+
 async fn authenticate_key(
     handle: &mut client::Handle<HostVerifier>,
     username: &str,
-    path: &Path,
-    passphrase: Option<&str>,
+    key: russh::keys::PrivateKey,
 ) -> Result<(), SshError> {
-    let key = russh::keys::load_secret_key(path, passphrase)
-        .map_err(|error| SshError::Message(format!("could not read private key: {error}")))?;
     let hash = handle.best_supported_rsa_hash().await?.flatten();
     let result = handle
         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))

@@ -27,6 +27,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Nishanth",
+    "copyright": "Copyright 2026 Nishanth. Licensed under Apache-2.0.",
+    "category": "DeveloperTool",
+    "shortDescription": "SSH client and VPS manager for desktop and Android.",
+    "longDescription": "Termix is an SSH client and VPS manager. It keeps saved machines, interactive terminals, SFTP, port forwards, and server metrics in one app, with host keys pinned to the fingerprint you verified and an encrypted sync between Android and desktop.",
+    "homepage": "https://github.com/nishanth-kj/Termix",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

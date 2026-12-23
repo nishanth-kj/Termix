@@ -71,6 +71,10 @@ pub struct Machine {
     pub notes: String,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    /// Terminals attach to a tmux session on the server, so a session started
+    /// on one device can be picked up on another.
+    #[serde(default)]
+    pub persistent_shell: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_connected_at: Option<DateTime<Utc>>,
@@ -87,6 +91,8 @@ pub struct NewMachine {
     pub notes: String,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    #[serde(default)]
+    pub persistent_shell: bool,
 }
 
 impl NewMachine {
@@ -132,6 +138,8 @@ pub enum Capability {
     FolderSyncApply,
     SystemMonitorSsh,
     SystemMonitorLocal,
+    ConfigSync,
+    PersistentShell,
     Docker,
     Kubernetes,
     Rdp,
@@ -143,7 +151,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in the order the support list shows them.
-    pub const ALL: [Capability; 20] = [
+    pub const ALL: [Capability; 22] = [
         Self::Ssh,
         Self::Sftp,
         Self::LocalTerminal,
@@ -154,6 +162,8 @@ impl Capability {
         Self::FolderSyncPlan,
         Self::FolderSyncApply,
         Self::PortForwardLocal,
+        Self::ConfigSync,
+        Self::PersistentShell,
         Self::PortForwardRemote,
         Self::Socks,
         Self::JumpHost,
@@ -176,9 +186,11 @@ impl Capability {
             | Self::SystemMonitorSsh
             | Self::SystemMonitorLocal
             | Self::FolderSyncPlan
-            | Self::FolderSyncApply => Support::Implemented,
-            Self::PortForwardLocal
-            | Self::PortForwardRemote
+            | Self::FolderSyncApply
+            | Self::PortForwardLocal
+            | Self::ConfigSync
+            | Self::PersistentShell => Support::Implemented,
+            Self::PortForwardRemote
             | Self::Socks
             | Self::JumpHost
             | Self::Docker
@@ -206,6 +218,8 @@ impl Capability {
             Self::FolderSyncApply => "Folder sync apply (copies only)",
             Self::SystemMonitorSsh => "SSH system metrics",
             Self::SystemMonitorLocal => "Local system metrics",
+            Self::ConfigSync => "Encrypted machine sync between devices",
+            Self::PersistentShell => "Persistent terminals (tmux) across devices",
             Self::Docker => "Docker",
             Self::Kubernetes => "Kubernetes",
             Self::Rdp => "RDP",
@@ -495,6 +509,7 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             group: None,
+            persistent_shell: false,
         };
         assert!(matches!(
             machine.validate(),

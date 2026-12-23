@@ -1,0 +1,5 @@
+# `cargo run` starts the `termix` CLI (the default workspace member).
+# `cargo app` starts the desktop app; build the UI first with `npm run build` in app/,
+# or use `npm run dev` in app/ for hot reload through the Tauri CLI.
+[alias]
+app = "run -p termix-app --bin termix-desktop"

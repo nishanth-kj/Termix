@@ -20,6 +20,7 @@ path = "src/main.rs"
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2.12", features = [] }
@@ -34,6 +35,9 @@ termix-ssh = { path = "../../crates/termix-ssh" }
 termix-storage = { path = "../../crates/termix-storage" }
 termix-sync = { path = "../../crates/termix-sync" }
 tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
 
 # iOS and Android do not allow an app to start a local shell.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

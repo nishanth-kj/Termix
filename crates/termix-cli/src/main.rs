@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use termix_core::{Capability, Machine, NewMachine, Protocol, Support};
 use termix_monitor::sample_local;
 use termix_network::tcp_probe;
+use termix_session::config_sync::{self, DEFAULT_REMOTE_PATH};
 use termix_session::{remote_metrics, SessionError, Workspace};
 use termix_sftp::Sftp;
 use termix_ssh::{Auth, SshError, SshSession};
@@ -87,6 +88,51 @@ enum Command {
     },
     /// Metrics for this computer, from the operating system.
     Local,
+    /// Share machines between devices, encrypted with TERMIX_SYNC_PASSPHRASE.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Forward 127.0.0.1:LOCAL on this device to HOST:PORT as seen from the machine,
+    /// until Ctrl+C.
+    Forward {
+        /// Saved machine id or unique name.
+        id: String,
+        /// Local port; 0 picks a free one.
+        #[arg(long, default_value_t = 0)]
+        local: u16,
+        /// Target as host:port, resolved on the machine.
+        #[arg(long, value_name = "HOST:PORT")]
+        to: String,
+        #[command(flatten)]
+        connect: ConnectArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Write an encrypted bundle of machines, host keys, and forwards.
+    Export {
+        /// File to write. Prints to stdout when omitted.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also include saved passwords and keys.
+        #[arg(long)]
+        secrets: bool,
+    },
+    /// Merge an encrypted bundle into this device.
+    Import { file: PathBuf },
+    /// Pull, merge, and push the bundle stored on a machine over SFTP.
+    Sync {
+        /// The machine that stores the bundle.
+        id: String,
+        #[arg(long, default_value = DEFAULT_REMOTE_PATH)]
+        path: String,
+        #[arg(long)]
+        secrets: bool,
+        #[command(flatten)]
+        connect: ConnectArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -106,6 +152,28 @@ enum MachineAction {
         tag: Vec<String>,
         #[arg(long)]
         group: Option<String>,
+    },
+    /// Change a saved machine. Options left out keep their value.
+    Edit {
+        /// Saved machine id or unique name.
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        username: Option<String>,
+        /// Replaces all tags when given.
+        #[arg(long)]
+        tag: Option<Vec<String>>,
+        /// An empty value removes the group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Attach terminals to the tmux session "termix".
+        #[arg(long)]
+        persistent_shell: Option<bool>,
     },
     List,
     Remove {
@@ -324,6 +392,13 @@ async fn run(dir: &Path, command: Command) -> Result<(), String> {
             print_json(&sample)?;
         }
         Command::Local => print_json(&sample_local()?)?,
+        Command::Config { action } => config_command(&workspace, action).await?,
+        Command::Forward {
+            id,
+            local,
+            to,
+            connect: args,
+        } => forward_command(&workspace, &id, local, &to, args).await?,
     }
     Ok(())
 }
@@ -352,9 +427,41 @@ fn machine_command(workspace: &Workspace, action: MachineAction) -> Result<(), S
                     notes: String::new(),
                     tags: tag,
                     group,
+                    persistent_shell: false,
                 })
                 .map_err(|e| e.to_string())?;
             println!("{}", machine.id);
+        }
+        MachineAction::Edit {
+            id,
+            name,
+            host,
+            port,
+            username,
+            tag,
+            group,
+            persistent_shell,
+        } => {
+            let current = load(workspace, &id)?;
+            let updated = workspace
+                .db
+                .update_machine(
+                    current.id,
+                    NewMachine {
+                        name: name.unwrap_or(current.name),
+                        host: host.unwrap_or(current.host),
+                        port: port.unwrap_or(current.port),
+                        username: username.unwrap_or(current.username),
+                        protocol: current.protocol,
+                        os_hint: current.os_hint,
+                        notes: current.notes,
+                        tags: tag.unwrap_or(current.tags),
+                        group: group.or(current.group),
+                        persistent_shell: persistent_shell.unwrap_or(current.persistent_shell),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{}", updated.id);
         }
         MachineAction::List => {
             for machine in workspace.db.list_machines().map_err(|e| e.to_string())? {
@@ -480,6 +587,85 @@ async fn sync_command(workspace: &Workspace, action: SyncAction) -> Result<(), S
     Ok(())
 }
 
+fn sync_passphrase() -> Result<String, String> {
+    match std::env::var("TERMIX_SYNC_PASSPHRASE") {
+        Ok(value) if value.chars().count() >= 8 => Ok(value),
+        Ok(_) => Err("TERMIX_SYNC_PASSPHRASE must be at least 8 characters".into()),
+        Err(_) => {
+            Err("set TERMIX_SYNC_PASSPHRASE. Passphrases are not accepted as arguments.".into())
+        }
+    }
+}
+
+async fn config_command(workspace: &Workspace, action: ConfigAction) -> Result<(), String> {
+    match action {
+        ConfigAction::Export { out, secrets } => {
+            let snapshot = workspace.snapshot(secrets).map_err(|e| e.to_string())?;
+            let text =
+                config_sync::seal(&snapshot, &sync_passphrase()?).map_err(|e| e.to_string())?;
+            match out {
+                Some(path) => std::fs::write(&path, text).map_err(|e| e.to_string())?,
+                None => print!("{text}"),
+            }
+        }
+        ConfigAction::Import { file } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let snapshot =
+                config_sync::open(&text, &sync_passphrase()?).map_err(|e| e.to_string())?;
+            print_json(&workspace.merge(&snapshot).map_err(|e| e.to_string())?)?;
+        }
+        ConfigAction::Sync {
+            id,
+            path,
+            secrets,
+            connect: args,
+        } => {
+            let passphrase = sync_passphrase()?;
+            let machine = load(workspace, &id)?;
+            let session = connect(workspace, &machine, args).await?;
+            let sftp = Sftp::open(&session).await.map_err(|e| e.to_string())?;
+            let report = workspace
+                .sync_through(&sftp, &path, &passphrase, secrets)
+                .await
+                .map_err(explain)?;
+            print_json(&report)?;
+        }
+    }
+    Ok(())
+}
+
+async fn forward_command(
+    workspace: &Workspace,
+    id: &str,
+    local: u16,
+    to: &str,
+    args: ConnectArgs,
+) -> Result<(), String> {
+    let (target_host, target_port) = to
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host.to_string(), port.parse().ok()?)))
+        .ok_or("--to must be HOST:PORT")?;
+    let machine = load(workspace, id)?;
+    let session = std::sync::Arc::new(connect(workspace, &machine, args).await?);
+    let forward = termix_ssh::forward::forward_local(
+        session,
+        termix_ssh::forward::ForwardSpec {
+            bind_address: "127.0.0.1".into(),
+            bind_port: local,
+            target_host,
+            target_port,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    println!(
+        "forwarding {} to {to} through {}. Press Ctrl+C to stop.",
+        forward.local_addr, machine.name
+    );
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     println!(
         "{}",
@@ -549,6 +735,20 @@ mod tests {
     #[test]
     fn command_line_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn new_commands_parse() {
+        assert!(Cli::try_parse_from(["termix", "config", "export", "--secrets"]).is_ok());
+        assert!(Cli::try_parse_from(["termix", "config", "sync", "box"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["termix", "forward", "box", "--to", "127.0.0.1:5432"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["termix", "machine", "edit", "box", "--port", "2222"]).is_ok()
+        );
+        // Secrets are never arguments.
+        assert!(Cli::try_parse_from(["termix", "config", "export", "--passphrase", "x"]).is_err());
     }
 
     #[test]

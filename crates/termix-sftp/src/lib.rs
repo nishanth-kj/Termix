@@ -122,9 +122,22 @@ impl Sftp {
         Ok(self.inner.read(path).await?)
     }
 
+    /// Replace the file's contents, creating it if needed. `SftpSession::write`
+    /// opens without create or truncate, so shorter data would leave the old tail.
     pub async fn write(&self, path: &str, data: &[u8]) -> Result<(), SftpError> {
-        self.inner.write(path, data).await?;
+        let mut file = self.inner.create(path).await?;
+        file.write_all(data).await?;
+        file.shutdown().await?;
         Ok(())
+    }
+
+    pub async fn exists(&self, path: &str) -> Result<bool, SftpError> {
+        Ok(self.inner.try_exists(path).await?)
+    }
+
+    /// Size in bytes, for refusing files too large to hold in memory.
+    pub async fn size(&self, path: &str) -> Result<u64, SftpError> {
+        Ok(self.inner.metadata(path).await?.len())
     }
 
     pub async fn create_dir(&self, path: &str) -> Result<(), SftpError> {

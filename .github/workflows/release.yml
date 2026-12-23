@@ -1,0 +1,236 @@
+name: Release
+
+# Builds every installer for a version tag and attaches them to a draft
+# GitHub Release. Review the draft, then publish it by hand.
+#
+# Job graph:
+#   create-release -> desktop (Windows, macOS universal, Linux) -+
+#                  -> android ----------------------------------+-> checksums
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release, for example v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: Create or reuse the draft release
+        id: release
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          if ! gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$repo" \
+              --draft \
+              --verify-tag \
+              --title "Termix $TAG" \
+              --generate-notes \
+              --notes "See [CHANGELOG.md](https://github.com/$repo/blob/$TAG/CHANGELOG.md) for the full list of changes.
+
+          Installers are unsigned. Verify downloads against \`SHA256SUMS.txt\`."
+          fi
+          id="$(gh release view "$TAG" --repo "$repo" --json databaseId --jq .databaseId)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: Desktop (${{ matrix.name }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            rust-targets: ""
+            args: ""
+          - name: macOS universal
+            os: macos-latest
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin
+          - name: Linux
+            os: ubuntu-22.04
+            rust-targets: ""
+            args: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Linux webview libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install UI dependencies
+        run: npm ci
+        working-directory: app
+
+      # Bundles are unsigned. Code signing needs certificates this repository does not have.
+      - uses: tauri-apps/tauri-action@v1
+        with:
+          projectPath: app
+          tauriScript: npx --yes @tauri-apps/cli@^2
+          args: ${{ matrix.args }}
+          releaseId: ${{ needs.create-release.outputs.release-id }}
+          retryAttempts: 1
+
+  android:
+    name: Android
+    needs: create-release
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 27.1.12297006
+      HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v4
+
+      - name: Install the NDK
+        run: |
+          sdkmanager "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Install UI dependencies
+        run: npm ci
+        working-directory: app
+
+      # Signed release build. The Gradle project does not read a keystore, so the
+      # unsigned outputs are signed here with the SDK's apksigner and the JDK's jarsigner.
+      - name: Build release APK and AAB
+        if: env.HAS_SIGNING_KEY == 'true'
+        run: cargo tauri android build --apk --aab --ci
+        working-directory: app
+
+      - name: Sign release APK and AAB
+        if: env.HAS_SIGNING_KEY == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/release.jks"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          build_tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          outputs=app/src-tauri/gen/android/app/build/outputs
+          mkdir -p dist
+
+          apk="$(find "$outputs/apk" -name '*release*.apk' | head -n 1)"
+          "$build_tools/zipalign" -p -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$build_tools/apksigner" sign \
+            --ks "$keystore" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "dist/termix-$TAG-android.apk" \
+            "$RUNNER_TEMP/aligned.apk"
+          "$build_tools/apksigner" verify "dist/termix-$TAG-android.apk"
+
+          aab="$(find "$outputs/bundle" -name '*.aab' | head -n 1)"
+          cp "$aab" "dist/termix-$TAG-android.aab"
+          jarsigner \
+            -keystore "$keystore" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -keypass:env ANDROID_KEY_PASSWORD \
+            "dist/termix-$TAG-android.aab" "$ANDROID_KEY_ALIAS"
+
+          rm -f "$keystore"
+
+      # Without signing secrets, ship a debug build signed with the throwaway debug
+      # key. It installs, but cannot be updated by a later signed release.
+      - name: Build debug APK
+        if: env.HAS_SIGNING_KEY != 'true'
+        run: cargo tauri android build --debug --apk --ci
+        working-directory: app
+
+      - name: Collect debug APK
+        if: env.HAS_SIGNING_KEY != 'true'
+        run: |
+          mkdir -p dist
+          apk="$(find app/src-tauri/gen/android/app/build/outputs/apk -name '*debug*.apk' | head -n 1)"
+          cp "$apk" "dist/termix-$TAG-android-debug.apk"
+
+      - name: Upload to the draft release
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  checksums:
+    name: SHA256SUMS
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hash every release asset
+        run: |
+          set -euo pipefail
+          mkdir assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets
+          cd assets
+          rm -f SHA256SUMS.txt
+          sha256sum -- * > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt
+        run: gh release upload "$TAG" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber

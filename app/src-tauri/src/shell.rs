@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -64,16 +64,19 @@ impl Shells {
         }
     }
 
-    /// The task owns the session, so the connection lives exactly as long as the terminal.
+    /// The connection is shared through the pool, so closing this terminal
+    /// leaves other terminals, file actions, and forwards on it running.
+    /// `command` replaces the login shell, for example to attach to tmux.
     pub async fn start_ssh(
         &self,
-        session: SshSession,
+        session: Arc<SshSession>,
         columns: u32,
         rows: u32,
+        command: Option<&str>,
         output: Channel<ShellEvent>,
     ) -> Result<u32, AppError> {
         let mut shell = session
-            .open_shell(columns, rows)
+            .open_shell_with(columns, rows, command)
             .await
             .map_err(AppError::other)?;
         let (sender, mut inputs) = mpsc::unbounded_channel();
@@ -102,7 +105,7 @@ impl Shells {
                 }
             }
             let _ = shell.close().await;
-            let _ = session.disconnect().await;
+            drop(session);
             let _ = output.send(ShellEvent::Closed);
         });
         Ok(self.register(sender))

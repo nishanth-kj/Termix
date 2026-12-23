@@ -60,9 +60,9 @@ impl russh::server::Handler for ServerSession {
     async fn auth_publickey(
         &mut self,
         _: &str,
-        key: &PublicKey,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<ServerAuth, Self::Error> {
-        Ok(if *key == self.shared.client_key {
+        Ok(if *key.public_key == self.shared.client_key {
             ServerAuth::Accept
         } else {
             ServerAuth::reject()
@@ -77,6 +77,34 @@ impl russh::server::Handler for ServerSession {
     ) -> Result<(), Self::Error> {
         self.channels.lock().await.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    // Port forwarding. Only loopback targets, so the test server cannot be used as a proxy.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if host_to_connect != "127.0.0.1" {
+            return Ok(());
+        }
+        let Ok(port) = u16::try_from(port_to_connect) else {
+            return Ok(());
+        };
+        let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+        });
         Ok(())
     }
 

@@ -18,11 +18,16 @@ termix-sftp = { path = "../termix-sftp" }
 termix-ssh = { path = "../termix-ssh" }
 termix-storage = { path = "../termix-storage" }
 termix-sync = { path = "../termix-sync" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 zeroize = { workspace = true }
 
+
 [dev-dependencies]
+uuid = { workspace = true }
 russh = { workspace = true }
 russh-sftp = { workspace = true }
 rand = "0.10"

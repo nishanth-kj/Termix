@@ -59,9 +59,9 @@ impl Vault {
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| CryptoError::Malformed)?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let mut ciphertext = cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(&nonce, plaintext)
             .map_err(|_| CryptoError::Decrypt)?;
         let mut packed = nonce_bytes.to_vec();
         packed.append(&mut ciphertext);
@@ -80,7 +80,10 @@ impl Vault {
         let (nonce_bytes, ciphertext) = packed.split_at(NONCE_LEN);
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| CryptoError::Malformed)?;
         cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(
+                &Nonce::try_from(nonce_bytes).map_err(|_| CryptoError::Malformed)?,
+                ciphertext,
+            )
             .map_err(|_| CryptoError::Decrypt)
     }
 }
@@ -112,6 +115,38 @@ pub fn unwrap_master_key(
     let mut arr = [0u8; KEY_LEN];
     arr.copy_from_slice(&key);
     Ok(Vault::from_key(arr))
+}
+
+/// Encrypt data under a passphrase alone, for a file that leaves this device.
+/// The output is base64 of a fresh random salt followed by the AES-256-GCM
+/// nonce and ciphertext. Anyone holding it learns only its length.
+pub fn seal_with_passphrase(passphrase: &str, plaintext: &[u8]) -> Result<String, CryptoError> {
+    if passphrase.is_empty() {
+        return Err(CryptoError::Derive);
+    }
+    let mut salt = [0u8; SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let sealed = Vault::from_key(*derive(passphrase, &salt)?).encrypt(plaintext)?;
+    let body = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed)
+        .map_err(|_| CryptoError::Malformed)?;
+    let mut packed = salt.to_vec();
+    packed.extend_from_slice(&body);
+    Ok(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        packed,
+    ))
+}
+
+/// Reverse [`seal_with_passphrase`]. A wrong passphrase fails with [`CryptoError::Decrypt`].
+pub fn open_with_passphrase(passphrase: &str, sealed: &str) -> Result<Vec<u8>, CryptoError> {
+    let packed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed.trim())
+        .map_err(|_| CryptoError::Malformed)?;
+    if packed.len() <= SALT_LEN {
+        return Err(CryptoError::Malformed);
+    }
+    let (salt, body) = packed.split_at(SALT_LEN);
+    let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+    Vault::from_key(*derive(passphrase, salt)?).decrypt(&body)
 }
 
 fn derive(passphrase: &str, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
@@ -205,6 +240,30 @@ mod tests {
         let blob = vault.encrypt(b"key-material").unwrap();
         assert_eq!(opened.decrypt(&blob).unwrap(), b"key-material");
         assert!(unwrap_master_key("wrong", &wrapped).is_err());
+    }
+
+    #[test]
+    fn passphrase_seal_round_trips_and_rejects_the_wrong_passphrase() {
+        let sealed = seal_with_passphrase("long sync phrase", b"{\"machines\":[]}").unwrap();
+        assert!(!sealed.contains("machines"));
+        assert_eq!(
+            open_with_passphrase("long sync phrase", &sealed).unwrap(),
+            b"{\"machines\":[]}"
+        );
+        assert!(matches!(
+            open_with_passphrase("other phrase", &sealed),
+            Err(CryptoError::Decrypt)
+        ));
+        assert!(matches!(
+            open_with_passphrase("x", "not base64!"),
+            Err(CryptoError::Malformed)
+        ));
+        assert!(seal_with_passphrase("", b"data").is_err());
+        // A fresh salt each time means equal input never looks equal.
+        assert_ne!(
+            sealed,
+            seal_with_passphrase("long sync phrase", b"{\"machines\":[]}").unwrap()
+        );
     }
 
     fn temp_key_path(name: &str) -> std::path::PathBuf {

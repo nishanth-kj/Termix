@@ -12,6 +12,8 @@ use termix_ssh::{Auth, SshError, SshSession};
 pub struct Credentials {
     pub password: Option<String>,
     pub key_path: Option<String>,
+    /// A pasted private key. iOS and Android cannot give the app a file path.
+    pub key_text: Option<String>,
     pub key_passphrase: Option<String>,
     pub remember: bool,
 }
@@ -36,6 +38,10 @@ pub enum AppError {
     NeedsCredentials {
         message: String,
         failed: bool,
+    },
+    /// Config sync needs a passphrase and none was given or saved.
+    NeedsPassphrase {
+        message: String,
     },
     Other {
         message: String,
@@ -74,9 +80,14 @@ impl From<SessionError> for AppError {
                 message,
                 failed: true,
             },
+            SessionError::NeedsPassphrase => Self::NeedsPassphrase { message },
             _ => Self::Other { message },
         }
     }
+}
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.trim().is_empty())
 }
 
 pub fn resolve_auth(
@@ -84,6 +95,12 @@ pub fn resolve_auth(
     machine: &Machine,
     credentials: &Credentials,
 ) -> Result<Auth, AppError> {
+    if let Some(key) = non_empty(&credentials.key_text) {
+        return Ok(Auth::PrivateKeyData {
+            key: key.to_string(),
+            passphrase: non_empty(&credentials.key_passphrase).map(str::to_string),
+        });
+    }
     if let Some(path) = credentials
         .key_path
         .as_deref()
@@ -126,6 +143,9 @@ pub fn remember_if_asked(
 ) -> Result<(), AppError> {
     if !credentials.remember {
         return Ok(());
+    }
+    if let Some(key) = non_empty(&credentials.key_text) {
+        return Ok(workspace.remember_key(machine, key)?);
     }
     match credentials
         .password
